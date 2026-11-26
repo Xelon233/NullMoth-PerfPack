@@ -1,6 +1,6 @@
---- /dev/null	2026-11-26 23:06:11
-+++ b/src/nouveau/vulkan/nvk_shadow_recycle.h	2026-11-26 21:32:19
-@@ -0,0 +1,227 @@
+--- /dev/null	2026-11-27 00:11:04
++++ b/src/nouveau/vulkan/nvk_shadow_recycle.h	2026-11-27 00:03:57
+@@ -0,0 +1,242 @@
 +/*
 + * Copyright 2026 NullMoth Systems
 + * SPDX-License-Identifier: MIT
@@ -54,6 +54,21 @@
 +};
 +
 +#define NVK_SR_INIT { PTHREAD_MUTEX_INITIALIZER, NULL, NULL, 0, 0, 0, 0, 0, { 0 } }
++
++/* Bucket >= 1 MB window shadow buffers to 4 MB steps so dragging a window edge reuses
++ * the same tiled VRAM allocation instead of hitting the kernel on every pixel step. */
++static inline uint64_t
++nvk_sr_bucket_size(uint64_t size_B, uint64_t align_B)
++{
++   uint64_t b = size_B;
++   if (b >= (1ull << 20)) {
++      const uint64_t step = 4ull << 20;
++      b = (b + step - 1) & ~(step - 1);
++   }
++   if (align_B > 1 && (b & (align_B - 1)) != 0)
++      b = (b + align_B - 1) & ~(align_B - 1);
++   return b;
++}
 +
 +static inline void
 +nvk_sr_destroy_list(struct nvk_sr_entry *list, void (*destroy)(void *mem))
@@ -228,8 +243,8 @@
 +}
 +
 +#endif /* NVK_SHADOW_RECYCLE_H */
---- a/src/nouveau/vulkan/nvk_cmd_draw.c	2026-11-26 23:06:11
-+++ b/src/nouveau/vulkan/nvk_cmd_draw.c	2026-11-26 21:32:53
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c	2026-11-27 00:11:04
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c	2026-11-27 00:04:03
 @@ -5,6 +5,7 @@
  #include "nvk_buffer.h"
  #include "nvk_entrypoints.h"
@@ -238,7 +253,7 @@
  #include "nvk_device.h"
  #include "nvk_format.h"
  #include "nvk_image.h"
-@@ -1082,14 +1083,21 @@
+@@ -1082,14 +1083,22 @@
  
     struct nvk_image_plane *plane = &image->linear_tiled_shadows[plane_idx];
     assert(plane->nil.size_B > 0);
@@ -250,15 +265,16 @@
 -                                &image->linear_tiled_shadow_mem[plane_idx]);
 -   if (result != VK_SUCCESS)
 -      return result;
++   const uint64_t alloc_B = nvk_shadow_bucket_size(plane->nil.size_B, plane->nil.align_B);
 +   struct nvkmd_mem *recycled =
-+      nvk_shadow_mem_take(dev, plane->nil.size_B, plane->nil.align_B,
++      nvk_shadow_mem_take(dev, alloc_B, plane->nil.align_B,
 +                          plane->nil.pte_kind, plane->nil.tile_mode);
 +   if (recycled != NULL) {
 +      image->linear_tiled_shadow_mem[plane_idx] = recycled;
 +   } else {
 +      VkResult result =
 +         nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
-+                                   plane->nil.size_B, plane->nil.align_B,
++                                   alloc_B, plane->nil.align_B,
 +                                   plane->nil.pte_kind, plane->nil.tile_mode,
 +                                   NVKMD_MEM_LOCAL,
 +                                   &image->linear_tiled_shadow_mem[plane_idx]);
@@ -268,8 +284,8 @@
  
     plane->addr = image->linear_tiled_shadow_mem[plane_idx]->va->addr;
  
---- a/src/nouveau/vulkan/nvk_image.c	2026-11-26 23:06:11
-+++ b/src/nouveau/vulkan/nvk_image.c	2026-11-26 21:32:56
+--- a/src/nouveau/vulkan/nvk_image.c	2026-11-27 00:11:04
++++ b/src/nouveau/vulkan/nvk_image.c	2026-11-27 00:04:05
 @@ -5,6 +5,7 @@
  #include "nvk_image.h"
  
@@ -278,7 +294,7 @@
  #include "nvk_instance.h"
  #include "nvk_device_memory.h"
  #include "nvk_entrypoints.h"
-@@ -1413,8 +1414,12 @@
+@@ -1413,8 +1414,13 @@
  
     for (uint8_t plane = 0; plane < image->plane_count; plane++) {
        assert(image->linear_tiled_shadows[plane].va == NULL);
@@ -286,15 +302,16 @@
 -         nvkmd_mem_unref(image->linear_tiled_shadow_mem[plane]);
 +      if (image->linear_tiled_shadow_mem[plane] != NULL) {
 +         const struct nil_image *snil = &image->linear_tiled_shadows[plane].nil;
++         const uint64_t alloc_B = nvk_shadow_bucket_size(snil->size_B, snil->align_B);
 +         nvk_shadow_mem_put(dev, image->linear_tiled_shadow_mem[plane],
-+                            snil->size_B, snil->align_B,
++                            alloc_B, snil->align_B,
 +                            snil->pte_kind, snil->tile_mode);
 +      }
     }
  
     simple_mtx_destroy(&image->tiled_shadow_mutex);
---- a/src/nouveau/vulkan/nvk_cmd_pool.c	2026-11-26 23:06:11
-+++ b/src/nouveau/vulkan/nvk_cmd_pool.c	2026-11-26 22:20:00
+--- a/src/nouveau/vulkan/nvk_cmd_pool.c	2026-11-27 00:11:04
++++ b/src/nouveau/vulkan/nvk_cmd_pool.c	2026-11-27 00:04:01
 @@ -15,6 +15,8 @@
  #define NVK_CMR_FENCE struct nvkmd_nvrm_fence
  #include "nvk_cmd_mem_recycle.h"
@@ -304,7 +321,7 @@
  #include "util/os_time.h"
  #include "nvkmd/nvrm/nvrm_xnu.h"
  
-@@ -162,13 +164,69 @@
+@@ -162,13 +164,75 @@
             (unsigned long long)s.slabs_created, (unsigned long long)s.slabs_released, (unsigned long long)s.released_idle,
             (unsigned long long)s.create_failed, (long long)conns, (long long)maps,
             hubs, (unsigned long long)hub_maps, (unsigned long long)hub_fallbacks);
@@ -330,6 +347,12 @@
 +   nvkmd_nvrm_fence_snapshot((struct nvkmd_dev *)dev, out);
 +}
 +
++uint64_t
++nvk_shadow_bucket_size(uint64_t size_B, uint64_t align_B)
++{
++   return nvk_sr_bucket_size(size_B, align_B);
++}
++
 +struct nvkmd_mem *
 +nvk_shadow_mem_take(struct nvk_device *dev,
 +                    uint64_t size_B, uint64_t align_B,
@@ -341,9 +364,9 @@
 +                                          nvk_slab_be_now_ms(),
 +                                          nvkmd_nvrm_fence_passed,
 +                                          nvk_cmr_destroy_mem);
-+}
-+
-+void
+ }
+ 
+ void
 +nvk_shadow_mem_put(struct nvk_device *dev, struct nvkmd_mem *mem,
 +                   uint64_t size_B, uint64_t align_B,
 +                   uint8_t pte_kind, uint16_t tile_mode)
@@ -356,9 +379,9 @@
 +                   nvk_cmr_destroy_mem)) {
 +      nvkmd_mem_unref(mem);
 +   }
- }
- 
- void
++}
++
++void
 +nvk_shadow_recycler_drain(struct nvk_device *dev)
 +{
 +   pthread_once(&nvk_sr_once, nvk_sr_load);
@@ -374,12 +397,13 @@
     unsigned busy = nvk_slab_drain(&nvk_slabs, &nvk_slab_be, dev);
     if (busy)
        fprintf(stderr, "nvk: device teardown: %u command-pool slab(s) still have chunks in use - left allocated\n", busy);
---- a/src/nouveau/vulkan/nvk_cmd_pool.h	2026-11-26 23:06:11
-+++ b/src/nouveau/vulkan/nvk_cmd_pool.h	2026-11-26 21:32:23
-@@ -76,6 +76,14 @@
+--- a/src/nouveau/vulkan/nvk_cmd_pool.h	2026-11-27 00:11:04
++++ b/src/nouveau/vulkan/nvk_cmd_pool.h	2026-11-27 00:03:59
+@@ -76,6 +76,15 @@
  /* Frees every recycled command-pool chunk of this device; call before its nvkmd device goes. */
  void nvk_cmd_mem_recycler_drain(struct nvk_device *dev);
  
++uint64_t nvk_shadow_bucket_size(uint64_t size_B, uint64_t align_B);
 +struct nvkmd_mem *nvk_shadow_mem_take(struct nvk_device *dev,
 +                                      uint64_t size_B, uint64_t align_B,
 +                                      uint8_t pte_kind, uint16_t tile_mode);

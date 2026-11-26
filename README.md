@@ -8,7 +8,7 @@
 
 ## 核心实测效果（RTX 3060 Laptop 6GB · 2K 165Hz HiDPI + 外接 2K 144Hz 双屏 · macOS 26.7.2）
 
-| 指标 | 优化前（NullMoth 3.1 默认） | 优化后（PerfPack v1.0.0） |
+| 指标 | 优化前（NullMoth 3.1 默认） | 优化后（PerfPack v1.0.1） |
 | :--- | :---: | :---: |
 | 显示翻转平均耗时 | `3.56 ms` | **`0.20–0.40 ms`**（降幅 ~90%） |
 | 同步翻转阻塞 / 迟到跳帧 / 稳态 GPU 超时 | `8–9` 次超时 | **`0` / `0` / `0`** |
@@ -32,7 +32,7 @@
 
 ## 快速安装（普通用户推荐）
 
-1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新版本的 `NullMoth-3.1-PerfPack-v1.0.0.tar.gz` 并解压；
+1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新版本的 `NullMoth-3.1-PerfPack-v1.0.1.tar.gz` 并解压；
 2. 在终端进入解压后的目录并执行：
 
 ```zsh
@@ -70,7 +70,7 @@ zsh uninstall_perf_pack.sh
 - **着色器磁盘缓存**：`MESA_SHADER_CACHE_MAX_SIZE=2G`。
 
 ### 3. Vulkan 驱动（`nvk` / `libvulkan_nouveau.dylib`）
-- **`patches/nvk-shadow-recycle.patch`**：为 `nvk_CmdBeginRendering` 的 `linear_tiled_shadow_mem` 增加带 GPU fence 安全保护、默认 `96 MB` 上限、16 槽、5 秒空闲自动释放的复用池（`NVK_SHADOW_RECYCLE_MB=0` 可关闭）；
+- **`patches/nvk-shadow-recycle.patch`**：为 `nvk_CmdBeginRendering` 的 `linear_tiled_shadow_mem` 增加带 GPU fence 安全保护、默认 `96 MB` 上限、16 槽、5 秒空闲自动释放与 `>= 1 MB` 窗口 **`4 MB` 跨尺寸桶化** 的复用池（`NVK_SHADOW_RECYCLE_MB=0` 可关闭），窗口缩放期间核态 tiled 分配耗时压至 `0 ms`；
 - **`patches/nvk-tsg-ws-prio.patch`**：`WindowServer` 自动获得硬件最高 GPU Runlist 优先级（`NVA06C_CTRL_INTERLEAVE_LEVEL_HIGH` + `4000 us` 时间片），普通应用设为 `LOW` + `1000 us` 短时间片（`NVRM_TSG_WS_PRIO=0` 可关闭）；
 - **`patches/nvk-idle-power.patch`**：`WindowServer` 默认不触发 `BOOST_TO_MAX`（`NVRM_610_BOOST_WS=1` 可恢复），普通应用需 1 秒内 `>= 12` 次提交才拉满 P0 且租约缩至 `2s`，显著降低轻载功耗与温度。
 
