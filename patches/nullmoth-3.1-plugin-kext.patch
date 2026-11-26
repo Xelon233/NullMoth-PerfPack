@@ -1,0 +1,748 @@
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 1d1c92c..3255bc0 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -2365,7 +2365,8 @@ static bool gIopFlipped[kNvMaxFB];
+ static unsigned gIopFlipLogs;
+ static bool nvAccelIopFlipNo(int why) { OSAddAtomic64(1, &gCntIopFlipNo[why & 7]); return false; }
+ struct NVIopFlipCache { IOSurface *s; NVResource *res; NVVidMemory *vm; void *kmem; unsigned long long bytes; unsigned long long use; };
+-static NVIopFlipCache gIopFlipCache[8];
++static const unsigned kNvIopFlipCacheSlots = 32;
++static NVIopFlipCache gIopFlipCache[kNvIopFlipCacheSlots];
+ static IOSimpleLock *gIopFlipCacheLock;
+ static unsigned long long gIopFlipCacheTick;
+ static bool nvAccelIopCacheGet(IOSurface *s, NVResource **res, NVVidMemory **vm, void **kmem, unsigned long long *bytes)
+@@ -2373,7 +2374,7 @@ static bool nvAccelIopCacheGet(IOSurface *s, NVResource **res, NVVidMemory **vm,
+     if (!gIopFlipCacheLock) return false;
+     bool hit = false;
+     IOSimpleLockLock(gIopFlipCacheLock);
+-    for (unsigned i = 0; i < 8; i++) if (gIopFlipCache[i].s == s) {
++    for (unsigned i = 0; i < kNvIopFlipCacheSlots; i++) if (gIopFlipCache[i].s == s) {
+         NVVidMemory *v = gIopFlipCache[i].vm;
+         if (v && v->fRmHandle == gIopFlipCache[i].kmem && v->fBytes == gIopFlipCache[i].bytes) {
+             *res = gIopFlipCache[i].res; *vm = v; *kmem = gIopFlipCache[i].kmem; *bytes = gIopFlipCache[i].bytes;
+@@ -2392,7 +2393,7 @@ static void nvAccelIopCachePut(IOSurface *s, NVResource *res, NVVidMemory *vm, v
+     ((OSObject *)s)->retain();
+     IOSimpleLockLock(gIopFlipCacheLock);
+     unsigned k = 0;
+-    for (unsigned i = 0; i < 8; i++) {
++    for (unsigned i = 0; i < kNvIopFlipCacheSlots; i++) {
+         if (gIopFlipCache[i].s == s) { k = i; break; }
+         if (!gIopFlipCache[i].s) { k = i; break; }
+         if (gIopFlipCache[i].use < gIopFlipCache[k].use) k = i;
+@@ -2419,7 +2420,8 @@ int thread_call_enter(struct thread_call *call);
+ struct NVIopAsync { void *pipe; IOService *fb; IOSurface *s; struct NVRMFlipRequest f; volatile SInt32 busy; struct thread_call *call;
+                     IOSurface *next; struct NVRMFlipRequest nextF; };
+ static NVIopAsync gIopAs[kNvMaxFB];
+-static SInt32 gIopAsyncRefuseRun;
++static SInt32 gIopAsyncRefuseRun[kNvMaxFB];
++static int gIopAsyncHeadOff[kNvMaxFB];
+ // WindowServer's next present waits here while the previous asynchronous flip is still on its way to the panel. It
+ // waited in IOSleep(1) steps, each overshooting by a millisecond or more - a large slice of a 6.9 ms frame at 144 Hz,
+ // where the desktop then ran near half the panel rate. The flip's worker wakes the waiter when it finishes; the busy
+@@ -2464,7 +2466,7 @@ static void nvAccelIopAsyncRun(void *p0, void *)
+     if (sym) sym->release();
+     const int outcome = nvAccelFlipOutcome(rr);
+     if (outcome == kNvFlipShown) {
+-        gIopAsyncRefuseRun = 0;
++        gIopAsyncRefuseRun[head] = 0;
+         if (gIopFlipPrev[head]) ((OSObject *)gIopFlipPrev[head])->release();
+         gIopFlipPrev[head] = gIopFlipFront[head]; gIopFlipFront[head] = s; gIopFlipped[head] = true;
+         const SInt64 n = OSAddAtomic64(1, &gCntIopFlip); OSAddAtomic64(1, &gCntIopAsync);
+@@ -2480,9 +2482,9 @@ static void nvAccelIopAsyncRun(void *p0, void *)
+         OSAddAtomic64(1, &gCntIopAsyncRefused); OSAddAtomic64(1, &gCntIopFlipNo[7]);
+         if (gIopFlipLogs < 8) { gIopFlipLogs++; ALOG("iop: async flip REFUSED (0x%x, flipResult %d) head %u -- that frame is not on the panel",
+                                                      (unsigned)rr, e->f.flipResult, head); }
+-        if (++gIopAsyncRefuseRun >= 3 && gIopAsync) {
+-            gIopAsync = 0;
+-            ALOG("iop: b89k 3 async refusals in a row -- debug.nvaccel_iop_async=0 (synchronous flip, which copies on refusal)");
++        if (++gIopAsyncRefuseRun[head] >= 3 && gIopAsync && !gIopAsyncHeadOff[head]) {
++            gIopAsyncHeadOff[head] = 1;
++            ALOG("iop: b89k 3 async refusals in a row on head %u -- disabling async flip on head %u only (other heads stay async)", head, head);
+         }
+         ((OSObject *)s)->release();
+     }
+@@ -2585,7 +2587,7 @@ static bool nvAccelIopFlip(IOService *fb, unsigned head, IOSurface *s, void *pip
+     if (!W || !H || P < 4 * W || H * P > bytes) return nvAccelIopFlipNo(6);
+     struct NVRMFlipRequest f; nvSVZero(&f, sizeof f);
+     f.version = NVRM_FLIP_ABI_VERSION; f.kapiMemory = kmem; f.allocationCookie = vm->fAllocationCookie; f.width = (unsigned)W; f.height = (unsigned)H; f.pitch = (unsigned)P;
+-    if (gIopAsync && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
++    if (gIopAsync && !gIopAsyncHeadOff[head] && pipe) return nvAccelIopAsyncStart(pipe, fb, head, s, &f);
+     nvSurfWaitReady(s->getSurfaceID());
+     const OSSymbol *sym = OSSymbol::withCStringNoCopy("nvFlipToSurfacePure");
+     IOReturn rr = sym ? fb->callPlatformFunction(sym, false, &f, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+diff --git a/kexts/NVRMFB/fb/nvrm-fb.cpp b/kexts/NVRMFB/fb/nvrm-fb.cpp
+index adb034e..5ecab13 100644
+--- a/kexts/NVRMFB/fb/nvrm-fb.cpp
++++ b/kexts/NVRMFB/fb/nvrm-fb.cpp
+@@ -53,6 +53,7 @@ static inline thread_call_t nvrmfbCall(thread_call_func_t fn, thread_call_param_
+ #include "../nvrm_edp_backlight.h"
+ #include "nvrm-allocation-table.h"
+ static IORecursiveLock *startLock();
++static IORecursiveLock *vramLock();
+ class NVRMCallReference {
+     OSObject *owner;
+ public:
+@@ -66,6 +67,23 @@ public:
+     ~NVRMDisplayGate() { if (lock) IORecursiveLockUnlock(lock); }
+     bool valid() const { return lock != nullptr; }
+ };
++// Per-head gate for fast flip/cursor work (flipToMemory, cursorApply, setCursorImage, submitConfig).
++// Mode/power transitions hold NVRMDisplayGate and enter submitConfig -> headLock in fixed order displayGate -> headLock.
++class NVRMHeadGate {
++    IORecursiveLock *lock;
++public:
++    explicit NVRMHeadGate(IORecursiveLock *l) : lock(l) { if (lock) IORecursiveLockLock(lock); }
++    ~NVRMHeadGate() { if (lock) IORecursiveLockUnlock(lock); }
++    bool valid() const { return lock != nullptr; }
++};
++// Separate gate for BAR1 VRAM allocation/release (vramGrant, vramRelease, gAllocations). Never nests with headLock/displayGate.
++class NVRMVramGate {
++    IORecursiveLock *lock;
++public:
++    NVRMVramGate() : lock(vramLock()) { if (lock) IORecursiveLockLock(lock); }
++    ~NVRMVramGate() { if (lock) IORecursiveLockUnlock(lock); }
++    bool valid() const { return lock != nullptr; }
++};
+ // The display gate with a deadline, for entry points a WindowServer thread sits in (mode changes). The recursive lock is shared by
+ // every framebuffer and held across slow work (start-up enumeration, hot-plug relights, flip waits); an unbounded wait here
+ // was a WindowServer watchdog kill after two minutes. A timeout fails the call and says who is waiting.
+@@ -694,6 +712,14 @@ class NVRMNVDAFramebuffer : public IOFramebuffer {
+     // the gate would deadlock with any thread that holds the gate and reaches setCursorImage.
+     thread_call_t fCursorCall = nullptr;
+     IOSimpleLock *fCurStateLock = nullptr;
++    IORecursiveLock *fHeadLock = nullptr;
++    IORecursiveLock *headLock() {
++        if (!fHeadLock) {
++            IORecursiveLock *l = IORecursiveLockAlloc();
++            if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&fHeadLock)) IORecursiveLockFree(l);
++        }
++        return fHeadLock;
++    }
+     static void cursorFire(thread_call_param_t p0, thread_call_param_t);
+     bool fCursorEnabled = false;
+     bool cursorInit();
+@@ -2184,6 +2210,15 @@ static IORecursiveLock *startLock()
+     }
+     return gL;
+ }
++static IORecursiveLock *vramLock()
++{
++    static IORecursiveLock *volatile gV = nullptr;
++    if (!gV) {
++        IORecursiveLock *l = IORecursiveLockAlloc();
++        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gV)) IORecursiveLockFree(l);
++    }
++    return gV;
++}
+ // Waiting for a flip to complete. Polling NVKMS's pending flag with IOSleep(1) overslept each check by a millisecond or
+ // more, and a frame went through two such waits: harmless in a 16.7 ms frame, but at 144 Hz (6.9 ms) the flip landed a
+ // vblank late and the desktop ran near half the panel rate while the hardware cursor stayed smooth (1401 "Record
+@@ -2316,7 +2351,8 @@ NvBool NVRMNVDAFramebuffer::submitConfig(struct NvKmsKapiRequestedModeSetConfig
+                                             struct NvKmsKapiModeSetReplyConfig *rep, NvBool commit, bool bootstrap,
+                                             bool cursorOnly, bool frame)
+ {
+-    if (!fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted) return NV_FALSE;
++    NVRMHeadGate headGate(headLock());
++    if (!headGate.valid() || !fKms || !fDev || !cfg || !rep || fHead >= 8 || fSubmissionFaulted) return NV_FALSE;
+     {   // a full mode set carries the variable-refresh state, so a mode change does not drop it
+         struct NvKmsKapiHeadRequestedConfig *vh = &cfg->headRequestedConfig[fHead];
+         const bool full = vh->modeSetConfig.bActive && (vh->flags.modeChanged || vh->flags.activeChanged || vh->flags.colorBpcChanged ||
+@@ -2752,7 +2788,7 @@ bool NVRMNVDAFramebuffer::cursorInit()
+ }
+ bool NVRMNVDAFramebuffer::cursorApply(bool imageChanged)
+ {
+-    NVRMDisplayGate gate; if (!gate.valid()) return false;
++    NVRMHeadGate gate(headLock()); if (!gate.valid()) return false;
+     if (!fKms || !fDev || !fCurSurf || !fModeSet) return false;
+     struct NvKmsKapiRequestedModeSetConfig *cfg =
+         (struct NvKmsKapiRequestedModeSetConfig *)IOMalloc(sizeof *cfg);
+@@ -2823,7 +2859,7 @@ static bool nvrmPackCursor(UInt32 *dst, unsigned dim, const UInt32 *src,
+ IOReturn NVRMNVDAFramebuffer::setCursorImage(void *cursorImage)
+ {
+     if (!fCurKva || !fCurSurf) return kIOReturnUnsupported;
+-    NVRMDisplayGate gate; if (!gate.valid()) return kIOReturnUnsupported;
++    NVRMHeadGate gate(headLock()); if (!gate.valid()) return kIOReturnUnsupported;
+     return setCursorImageLocked(cursorImage);
+ }
+ IOReturn NVRMNVDAFramebuffer::setCursorImageLocked(void *cursorImage)
+@@ -3459,6 +3495,7 @@ void NVRMNVDAFramebuffer::free()
+ {
+     if (fFlipCacheLock) { IOSimpleLockFree(fFlipCacheLock); fFlipCacheLock = nullptr; }
+     if (fCurStateLock) { IOSimpleLockFree(fCurStateLock); fCurStateLock = nullptr; }
++    if (fHeadLock) { IORecursiveLockFree(fHeadLock); fHeadLock = nullptr; }
+     fConsKva = nullptr; OSSafeReleaseNULL(fConsMap); OSSafeReleaseNULL(fConsMem);
+     OSSafeReleaseNULL(fPxMap);
+     super::free();
+@@ -4712,7 +4749,7 @@ SYSCTL_INT(_debug, OID_AUTO, nvrmfb_flip_interval, CTLFLAG_RW | CTLFLAG_LOCKED,
+ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsSum, "microseconds spent in pure-flip applyModeSetConfig");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_n, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipN, "pure flips timed");
+ SYSCTL_QUAD(_debug, OID_AUTO, nvrmfb_flip_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gFlipUsMax, "the slowest pure flip, us");
+-static bool gFbSysctl = false;
++static volatile SInt32 gFbSysctl = 0;
+ void nvrmfbColorChanged(bool needsModeset);
+ static int nvrmfbColorSysctl SYSCTL_HANDLER_ARGS
+ {
+@@ -4733,7 +4770,7 @@ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_range, CTLTYPE_INT | CTLFLAG_RW | CTL
+ SYSCTL_PROC(_debug, OID_AUTO, nvrmfb_color_vibrance, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &gVibrance, 3, nvrmfbColorSysctl, "I", "saturation gain in percent, -100 (grey) to 100 (double); 0 off");
+ static void nvrmfbInstallSysctl(void)
+ {
+-    if (gFbSysctl) return; gFbSysctl = true;
++    if (!OSCompareAndSwap(0, 1, &gFbSysctl)) return;
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grants);   sysctl_register_oid(&sysctl__debug_nvrmfb_vram_grant_bytes);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_releases); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_release_bytes);
+     sysctl_register_oid(&sysctl__debug_nvrmfb_vram_mapped_bytes); sysctl_register_oid(&sysctl__debug_nvrmfb_vram_budget_bytes);
+@@ -4751,7 +4788,7 @@ static void nvrmfbInstallSysctl(void)
+ 
+ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
+ {
+-    NVRMDisplayGate gate; if (!gate.valid()) return false;
++    NVRMVramGate gate; if (!gate.valid()) return false;
+     nvrmfbInstallSysctl();
+     r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
+     if (!fKms || !fDev) { FBLOG("nvAllocVram: no NVKMS device yet"); return false; }
+@@ -4925,7 +4962,7 @@ bool NVRMNVDAFramebuffer::vramGrant(struct NVRMVramRequest *r)
+ 
+ bool NVRMNVDAFramebuffer::vramRelease(struct NVRMVramRequest *r)
+ {
+-    NVRMDisplayGate gate; if (!gate.valid()) return false;
++    NVRMVramGate gate; if (!gate.valid()) return false;
+     struct NvKmsKapiMemory *mem = (struct NvKmsKapiMemory *)r->handle;
+     if (!mem || !fKms || !fDev) return false;
+     if (!gAllocations.remove(mem, r->allocationCookie)) return false;
+@@ -5032,11 +5069,13 @@ IOReturn NVRMNVDAFramebuffer::callPlatformFunction(const OSSymbol *functionName,
+ bool NVRMNVDAFramebuffer::flipToMemory(struct NvKmsKapiMemory *mem, unsigned w, unsigned h,
+                                    unsigned pitch, int *rcOut, bool pure, UInt64 cookie)
+ {
+-    NVRMDisplayGate gate; if (!gate.valid() || fSubmissionFaulted) return false;
++    if (rcOut) *rcOut = -1;
+     if (mem) {
+-        const UInt64 bytes = gAllocations.size(mem, cookie);
++        UInt64 bytes = 0;
++        { NVRMVramGate vgate; if (!vgate.valid()) return false; bytes = gAllocations.size(mem, cookie); }
+         if (!bytes || !w || !h || w > 65535 || h > 65535 || (UInt64)w * 4 > pitch || (UInt64)pitch * h > bytes) return false;
+     }
++    NVRMHeadGate gate(headLock()); if (!gate.valid() || fSubmissionFaulted) return false;
+     if (rcOut) *rcOut = -1;
+     if (!fKms || !fDev || (!mem && !fSurf)) return false;
+     if (!mem) { w = fW; h = fH; pitch = fPitch; }
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index 35bb24e..a365f8b 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -674,12 +674,34 @@ static bool nvmtl_angle_chrome_family(void)
+     }
+     return false;
+ }
++static bool nvmtl_angle_proc_excluded(const char *me)
++{
++    const char *ex = getenv("NVMTL_ANGLE_METAL_EXCLUDE");
++    if (!ex || !*ex || !me || !*me) return false;
++    const char *p = ex;
++    while (*p) {
++        while (*p == ',' || *p == ' ' || *p == '\t') p++;
++        const char *s = p;
++        while (*p && *p != ',') p++;
++        size_t n = (size_t)(p - s);
++        while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
++        if (n && strncmp(me, s, n) == 0 && (me[n] == '\0' || me[n] == ' '))
++            return true;
++    }
++    return false;
++}
+ __attribute__((constructor)) static void nvmtl_angle_allow_nvidia(void)
+ {
++#ifdef __OBJC__
++    nvmtl_conf_settle();
++#endif
+     const char *opt = getenv("NVMTL_ANGLE_METAL");
+     if (opt && !strcmp(opt, "0")) return;
+     const char *me = getprogname();
+-    if (!(opt && !strcmp(opt, "1")) && !nvmtl_angle_chrome_family()) return;
++    if (!(opt && !strcmp(opt, "1"))) {
++        if (nvmtl_angle_proc_excluded(me)) return;
++        if (!nvmtl_angle_chrome_family()) return;
++    }
+     const char *key = "ANGLE_FEATURE_OVERRIDES_DISABLED", *rule = "disableMetalOnNvidia";
+     const char *cur = getenv(key);
+     if (cur && strstr(cur, rule)) return;
+@@ -1541,7 +1563,7 @@ static int nvmtl_ic_on(void)
+ static uint64_t nvmtl_ic_max_bytes(void)
+ {
+     static uint64_t v; static dispatch_once_t o;
+-    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 64 : 16) << 20; });
++    dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_MAX_MB", nvmtl_vk_vram_bytes() >= (4ull << 30) ? 64 : 16) << 20; });
+     return v;
+ }
+ // The cookie an import stores in its surface; a surface id that is reused after the surface is freed carries none.
+@@ -1558,17 +1580,124 @@ static uint64_t nvmtl_ic_cookie_read(IOSurfaceRef surf)
+     if (v) CFRelease(v);
+     return c;
+ }
+-static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
++#define NVMTL_IC_IMG_SLOTS 256
++typedef struct {
++    uintptr_t buf_id;
++    uint32_t w, h, vkf, bpp;
++    uint8_t a8, stex;
++    size_t row;
++    uint64_t seq;
++    nvk_image img;
++} nvmtl_ic_img_slot;
++static nvmtl_ic_img_slot g_ic_img[NVMTL_IC_IMG_SLOTS];
++static uint64_t g_ic_img_seq;
++
++static int nvmtl_ic_img_park_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_SURF_IMG_PARK");
++        on = !(e && e[0] == '0');
++    }
++    return on && nvmtl_ic_on();
++}
++static int nvmtl_ic_img_drain_buf_locked(uintptr_t buf_id, nvk_image *out, int max)
+ {
+-    for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
++    int n = 0;
++    for (int i = 0; i < NVMTL_IC_IMG_SLOTS && n < max; i++) {
++        if (g_ic_img[i].buf_id == buf_id) {
++            out[n++] = g_ic_img[i].img;
++            memset(&g_ic_img[i], 0, sizeof g_ic_img[i]);
++        }
++    }
++    return n;
+ }
+-static void nvmtl_ic_expire_now(void)
++static int nvmtl_ic_img_take(uintptr_t buf_id, uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex, size_t row, nvk_image *out)
++{
++    if (!nvmtl_ic_img_park_on() || !buf_id) return 0;
++    const uint8_t ka8 = a8 ? 1 : 0, kstex = stex ? 1 : 0;
++    const uint32_t kbpp = bpp ? bpp : 4;
++    int hit = 0;
++    os_unfair_lock_lock(&g_ic_lock);
++    for (int i = 0; i < NVMTL_IC_IMG_SLOTS; i++) {
++        nvmtl_ic_img_slot *e = &g_ic_img[i];
++        if (e->buf_id == buf_id && e->w == w && e->h == h && e->vkf == vkf && e->bpp == kbpp &&
++            e->a8 == ka8 && e->stex == kstex && e->row == row) {
++            *out = e->img;
++            memset(e, 0, sizeof *e);
++            hit = 1;
++            break;
++        }
++    }
++    os_unfair_lock_unlock(&g_ic_lock);
++    return hit;
++}
++static int nvmtl_ic_img_put(uintptr_t buf_id, nvk_image *img, uint8_t a8, uint8_t stex, size_t row)
+ {
+-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
++    if (!nvmtl_ic_img_park_on() || !buf_id || !img || !img->img) return 0;
++    nvk_image evict; int has_evict = 0;
+     os_unfair_lock_lock(&g_ic_lock);
+-    const int n = nvmtl_ic_expire(&g_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), nvmtl_ic_idle_ns(), 0, gone, NVMTL_IC_SLOTS);
++    int live = 0;
++    for (int i = 0; i < NVMTL_IC_SLOTS; i++) {
++        if (g_ic.s[i].id == buf_id && !g_ic.s[i].stale) { live = 1; break; }
++    }
++    if (!live) {
++        os_unfair_lock_unlock(&g_ic_lock);
++        return 0;
++    }
++    int slot = -1;
++    for (int i = 0; i < NVMTL_IC_IMG_SLOTS; i++) {
++        if (!g_ic_img[i].buf_id) { slot = i; break; }
++    }
++    if (slot < 0) {
++        uint64_t oldest = UINT64_MAX;
++        for (int i = 0; i < NVMTL_IC_IMG_SLOTS; i++) {
++            if (g_ic_img[i].seq < oldest) { oldest = g_ic_img[i].seq; slot = i; }
++        }
++        evict = g_ic_img[slot].img;
++        has_evict = 1;
++    }
++    nvmtl_ic_img_slot *e = &g_ic_img[slot];
++    e->buf_id = buf_id;
++    e->w = img->w; e->h = img->h; e->vkf = img->fmt; e->bpp = img->bpp;
++    e->a8 = a8; e->stex = stex; e->row = row;
++    e->seq = ++g_ic_img_seq;
++    e->img = *img;
++    memset(img, 0, sizeof *img);
+     os_unfair_lock_unlock(&g_ic_lock);
+-    nvmtl_ic_destroy_all(gone, n);
++    if (has_evict) nvmtl_vk_image_destroy(&evict);
++    return 1;
++}
++static void nvmtl_ic_destroy_all(unsigned char (*gone)[NVMTL_IC_PAYLOAD], int n)
++{
++    for (int i = 0; i < n; i++) {
++        nvk_buffer b; memcpy(&b, gone[i], sizeof b);
++        for (;;) {
++            nvk_image imgs[16];
++            os_unfair_lock_lock(&g_ic_lock);
++            int k = nvmtl_ic_img_drain_buf_locked((uintptr_t)b.buf, imgs, 16);
++            os_unfair_lock_unlock(&g_ic_lock);
++            for (int j = 0; j < k; j++) nvmtl_vk_image_destroy(&imgs[j]);
++            if (k < 16) break;
++        }
++        nvmtl_vk_buffer_destroy(&b);
++    }
++}
++static void nvmtl_ic_expire_now(void)
++{
++    static _Atomic uint64_t last_ns;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t prev = atomic_load_explicit(&last_ns, memory_order_relaxed);
++    if (now >= prev && now - prev < 250000000ull) return;
++    atomic_store_explicit(&last_ns, now, memory_order_relaxed);
++    for (;;) {
++        unsigned char gone[64][NVMTL_IC_PAYLOAD];
++        os_unfair_lock_lock(&g_ic_lock);
++        const int n = nvmtl_ic_expire(&g_ic, now, nvmtl_ic_idle_ns(), 0, gone, 64);
++        os_unfair_lock_unlock(&g_ic_lock);
++        nvmtl_ic_destroy_all(gone, n);
++        if (n < 64) break;
++    }
+ }
+ // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
+ // Release with nvmtl_ic_put. 0 = ok.
+@@ -1612,8 +1741,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
+         if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % 32 == 0) {
+             nvk_buffer vb;
+             if (!nvmtl_ic_get(surf, row * h, &vb)) {
+-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
+-                    t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
++                if (nvmtl_ic_img_take((uintptr_t)vb.buf, w, h, vkf, bpp, a8, stex, row, &t->_i) ||
++                    !nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
++                    t->_vramBuf = vb; t->_vramOn = YES; t->_vramRow = row; t->_vramA8 = a8 ? 1 : 0; t->_vramStex = stex ? 1 : 0; g_surf_vram++;
+                     uint32_t seed = IOSurfaceGetSeed(surf);
+                     int current = nvmtl_vram_tag_current(surf, 0, seed);
+                     if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+diff --git a/plugin/NVMTLEventSync.m b/plugin/NVMTLEventSync.m
+index dc901ec..a52056f 100644
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -389,7 +389,11 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
+     // =1 for every surface write, =0 for none.
+     static int after = -1;
+-    if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
++    const char *schedEnv = getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES");
++    if (after < 0) {
++        after = nvmtl_schedule_after_mode(schedEnv, getprogname());
++        if ((!schedEnv || !*schedEnv) && after == 3 && nvmtl_angle_chrome_family()) after = 1;
++    }
+     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
+     for (NVMTLTexture *s in part->surfaces) {
+         if (s == drawable || !after) continue;
+@@ -890,7 +894,13 @@ static void nvmtl_ahead_kick(void) {
+ static void nvmtl_pump_buffers(void) {
+     static dispatch_once_t once; static dispatch_queue_t worker;
+     const BOOL async = nvmtl_async_commit_on();
+-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
++    if (async) dispatch_once(&once, ^{
++        const char *qe = getenv("NVMTL_EXEC_QOS");
++        dispatch_queue_attr_t attr = (qe && qe[0] == '0')
++            ? DISPATCH_QUEUE_SERIAL
++            : dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++        worker = dispatch_queue_create("nvmtl.execution", attr);
++    });
+     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (!nvmtl_pending_buffers.count) return;
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+index 08256e1..070f668 100644
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -54,7 +54,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); if (b->
+   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
+   uint32_t _baseSlice, _baseLevel;
+   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
+-  nvk_buffer _vramBuf; BOOL _vramOn;
++  nvk_buffer _vramBuf; BOOL _vramOn; size_t _vramRow; uint8_t _vramA8, _vramStex;
+   nvk_buffer _hostPages;   // this surface's pages imported for the host copies (nvmtl_host_pages), kept while they hold
+   BOOL _stex;
+   uint64_t _resid;
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index ae79523..0d97b05 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -1475,6 +1475,7 @@ - (void)dealloc {
+     if (_swzView) nvmtl_vk_image_view_destroy(_swzView);
+     if (!_parent && _parkable && _subHeap && _i.img) nvmtl_heap_park(_subHeap, &_i, _pkey, _heapOffset, _pkLen);
+     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
++    if (!_parent && _vramOn && _i.img) nvmtl_ic_img_put((uintptr_t)_vramBuf.buf, &_i, _vramA8, _vramStex, _vramRow);
+     if (!_parent) { nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i); }
+     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
+     if (_sparseHeap) {   // a sparse texture's pages go back to its heap (the mapped blocks and the mip tail)
+diff --git a/plugin/nvmtl_hazard.h b/plugin/nvmtl_hazard.h
+index e07c80e..42c8ffc 100644
+--- a/plugin/nvmtl_hazard.h
++++ b/plugin/nvmtl_hazard.h
+@@ -132,6 +132,22 @@ static _Atomic uint32_t g_hz_region = 1;   // region ids, unique across command
+ static inline uint32_t hz_new_region(void) { uint32_t r = atomic_fetch_add_explicit(&g_hz_region, 1, memory_order_relaxed) + 1; return r ? r : 1; }
+ #define HZ_TOMB ((VkCommandBuffer)(uintptr_t)1)
+ 
++static int nvmtl_hz_proc_in_list(const char *list, const char *me)
++{
++    if (!list || !*list || !me || !*me) return 0;
++    const size_t mln = strlen(me);
++    for (const char *p = list; *p; ) {
++        while (*p == ',' || *p == ' ' || *p == '\t') p++;
++        const char *q = p;
++        while (*q && *q != ',') q++;
++        const char *e = q;
++        while (e > p && (e[-1] == ' ' || e[-1] == '\t')) e--;
++        const size_t tok = (size_t)(e - p);
++        if (tok == mln && !strncmp(p, me, tok)) return 1;
++        p = *q ? q + 1 : q;
++    }
++    return 0;
++}
+ static int g_hz_m = -1;
+ int nvmtl_hz_mode(void)
+ {
+@@ -139,8 +155,14 @@ int nvmtl_hz_mode(void)
+     if (m < 0) {
+         const char *e = getenv("NVMTL_HAZARD");
+         int v = !e ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "census") ? 2 : 0;
+-        nvlog("vk: hazard tracking %s (NVMTL_HAZARD=%s)", v == 1 ? "ON - encoders barrier only on a read/write overlap" :
+-              v == 2 ? "CENSUS - the model counts what it would skip; every barrier is still emitted" : "off", e ? e : "unset");
++        const char *only = getenv("NVMTL_HAZARD_ONLY");
++        const char *excl = getenv("NVMTL_HAZARD_EXCLUDE");
++        const char *me = getprogname();
++        if (v == 1 && only && *only && !nvmtl_hz_proc_in_list(only, me)) v = 0;
++        if (v == 1 && excl && *excl && nvmtl_hz_proc_in_list(excl, me)) v = 0;
++        nvlog("vk: hazard tracking %s (NVMTL_HAZARD=%s%s%s)", v == 1 ? "ON - encoders barrier only on a read/write overlap" :
++              v == 2 ? "CENSUS - the model counts what it would skip; every barrier is still emitted" : "off",
++              e ? e : "unset", only && *only ? ", filtered-only" : "", excl && *excl ? ", filtered-excl" : "");
+         m = g_hz_m = v;
+     }
+     return m;
+diff --git a/plugin/nvmtl_import_cache.h b/plugin/nvmtl_import_cache.h
+index 8d831e6..6bdb456 100644
+--- a/plugin/nvmtl_import_cache.h
++++ b/plugin/nvmtl_import_cache.h
+@@ -12,7 +12,7 @@
+ #include <stddef.h>
+ #include <string.h>
+ 
+-#define NVMTL_IC_SLOTS 128
++#define NVMTL_IC_SLOTS 512
+ #define NVMTL_IC_PAYLOAD 160
+ typedef struct {
+     uint32_t sid; size_t need; uint64_t cookie;
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 95d6f6e..8c803d8 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -9128,11 +9128,15 @@ static int nvmtl_hp_share_on(void)
+ }
+ static void nvmtl_hp_expire(void)
+ {
+-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
+-    pthread_mutex_lock(&g_hp_lock);
+-    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
+-    pthread_mutex_unlock(&g_hp_lock);
+-    for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    for (;;) {
++        unsigned char gone[64][NVMTL_IC_PAYLOAD];
++        pthread_mutex_lock(&g_hp_lock);
++        const int n = nvmtl_ic_expire(&g_hp_ic, now, 2000000000ull, 0, gone, 64);
++        pthread_mutex_unlock(&g_hp_lock);
++        for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
++        if (n < 64) break;
++    }
+ }
+ /* 1 and *tmp filled when a lease serves these pages; 0 when the caller imports them itself. */
+ static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)
+@@ -11049,6 +11053,18 @@ int nvmtl_vk_image_create_buffer_alias(uint32_t w, uint32_t h, uint32_t vkfmt, u
+     else { nvmtl_commit_image(&pending); *out = pending; }
+     return result;
+ }
++typedef struct {
++    uint32_t vkfmt, bpp;
++    uint8_t a8, wantS, wantR, linmod;
++    int8_t ok;
++    uint8_t storage, render, mutable_ok;
++    uint32_t vmask, nlist;
++    VkFormat vlist[32];
++} nvmtl_buf_alias_fmt_entry;
++static pthread_mutex_t g_buf_alias_fmt_lock = PTHREAD_MUTEX_INITIALIZER;
++static nvmtl_buf_alias_fmt_entry g_buf_alias_fmt_cache[32];
++static uint32_t g_buf_alias_fmt_count;
++
+ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
+                                        const nvk_buffer *b, size_t offset, size_t row_pitch, nvk_image *out)
+ {
+@@ -11062,16 +11078,97 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         nvlog("buffer texture: bytesPerRow %zu is not a multiple of 32 B (the texture header's linear pitch unit)", row_pitch); return -1; }
+     if (offset > b->size || (size_t)row_pitch * (h - 1) + (size_t)w * bpp > b->size - offset) {
+         nvlog("buffer texture: %ux%u at offset %zu pitch %zu overruns the %zu-byte buffer", w, h, offset, row_pitch, b->size); return -1; }
+-    PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
+-    VkFormatProperties fp; memset(&fp, 0, sizeof fp);
+-    if (gfp) gfp(g_pdev, (VkFormat)vkfmt, &fp);
+-    VkFormatFeatureFlags lf = fp.linearTilingFeatures;
+-    if (!(lf & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { nvlog("buffer texture: VkFormat %u cannot be sampled LINEAR (features 0x%x)", vkfmt, (unsigned)lf); return -1; }
+-    int wantS = storage, wantR = render;
+-    storage = storage && !a8 && (lf & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+-    render = render && (lf & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+-    if (wantS != storage || wantR != render)
+-        nvlog("buffer texture: VkFormat %u linear features 0x%x drop%s%s", vkfmt, (unsigned)lf, wantS != storage ? " ShaderWrite" : "", wantR != render ? " RenderTarget" : "");
++    const uint8_t key_a8 = a8 ? 1 : 0, key_s = storage ? 1 : 0, key_r = render ? 1 : 0, key_lm = g_linmod ? 1 : 0;
++    nvmtl_buf_alias_fmt_entry ce;
++    int cached = 0;
++    pthread_mutex_lock(&g_buf_alias_fmt_lock);
++    for (uint32_t i = 0; i < g_buf_alias_fmt_count; i++) {
++        const nvmtl_buf_alias_fmt_entry *e = &g_buf_alias_fmt_cache[i];
++        if (e->vkfmt == vkfmt && e->bpp == bpp && e->a8 == key_a8 && e->wantS == key_s && e->wantR == key_r && e->linmod == key_lm) {
++            ce = *e; cached = 1; break;
++        }
++    }
++    pthread_mutex_unlock(&g_buf_alias_fmt_lock);
++
++    VkFormat vlist[32];
++    uint32_t vmask = 0, nlist = 0;
++    int mutable_ok = 0;
++    if (cached) {
++        if (!ce.ok) return -1;
++        storage = ce.storage; render = ce.render;
++        vmask = ce.vmask; nlist = ce.nlist; mutable_ok = ce.mutable_ok;
++        if (nlist) memcpy(vlist, ce.vlist, nlist * sizeof(VkFormat));
++    } else {
++        static PFN_vkGetPhysicalDeviceFormatProperties gfp; static int gfp_tried;
++        if (!gfp_tried) { gfp_tried = 1; gfp = (PFN_vkGetPhysicalDeviceFormatProperties)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties"); }
++        VkFormatProperties fp; memset(&fp, 0, sizeof fp);
++        if (gfp) gfp(g_pdev, (VkFormat)vkfmt, &fp);
++        VkFormatFeatureFlags lf = fp.linearTilingFeatures;
++        memset(&ce, 0, sizeof ce);
++        ce.vkfmt = vkfmt; ce.bpp = bpp; ce.a8 = key_a8; ce.wantS = key_s; ce.wantR = key_r; ce.linmod = key_lm;
++        if (!(lf & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
++            nvlog("buffer texture: VkFormat %u cannot be sampled LINEAR (features 0x%x)", vkfmt, (unsigned)lf);
++            ce.ok = 0;
++            pthread_mutex_lock(&g_buf_alias_fmt_lock);
++            if (g_buf_alias_fmt_count < (uint32_t)(sizeof g_buf_alias_fmt_cache / sizeof *g_buf_alias_fmt_cache))
++                g_buf_alias_fmt_cache[g_buf_alias_fmt_count++] = ce;
++            pthread_mutex_unlock(&g_buf_alias_fmt_lock);
++            return -1;
++        }
++        int wantS = storage, wantR = render;
++        storage = storage && !a8 && (lf & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
++        render = render && (lf & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
++        if (wantS != storage || wantR != render)
++            nvlog("buffer texture: VkFormat %u linear features 0x%x drop%s%s", vkfmt, (unsigned)lf, wantS != storage ? " ShaderWrite" : "", wantR != render ? " RenderTarget" : "");
++        const VkImageUsageFlags probe_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
++            | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0);
++        const VkFormat *vtbl = NULL;
++        const uint32_t vtbln = a8 ? 0 : nvmtl_vk_view_group(bpp, &vtbl);
++        if (vtbln) {
++            const VkFormatFeatureFlags need = nvmtl_vk_usage_features(probe_usage);
++            int self_listed = 0;
++            for (uint32_t i = 0; i < vtbln && nlist < (uint32_t)(sizeof vlist / sizeof *vlist); i++) {
++                VkFormatProperties pp; memset(&pp, 0, sizeof pp);
++                if (gfp) gfp(g_pdev, vtbl[i], &pp);
++                if ((pp.linearTilingFeatures & need) != need) continue;
++                if ((uint32_t)vtbl[i] == vkfmt) self_listed = 1;
++                vlist[nlist++] = vtbl[i];
++                vmask |= 1u << i;
++            }
++            if (!self_listed || nlist < 2) {
++                if (nlist) nvlog("buffer texture: VkFormat %u stays single-format - only %u of its %u same-size format(s) are supported LINEAR for usage 0x%x%s",
++                                 vkfmt, nlist, vtbln, (unsigned)probe_usage, self_listed ? "" : " and its own format is not among them");
++                vmask = 0; nlist = 0;
++            }
++        }
++        if (nlist) {
++            static PFN_vkGetPhysicalDeviceImageFormatProperties2 gif; static int gif_tried;
++            if (!gif_tried) { gif_tried = 1; gif = (PFN_vkGetPhysicalDeviceImageFormatProperties2)pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties2"); }
++            VkImageFormatListCreateInfo qfl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, nlist, vlist };
++            VkPhysicalDeviceImageDrmFormatModifierInfoEXT qmi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &qfl,
++                0 , VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
++            VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, g_linmod ? (void *)&qmi : (void *)&qfl,
++                (VkFormat)vkfmt, VK_IMAGE_TYPE_2D, g_linmod ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_LINEAR,
++                probe_usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
++            VkImageFormatProperties2 qo; memset(&qo, 0, sizeof qo); qo.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
++            VkResult qr = gif ? gif(g_pdev, &qi, &qo) : VK_ERROR_EXTENSION_NOT_PRESENT;
++            if (qr == VK_SUCCESS) { mutable_ok = 1; }
++            else { nvlog("buffer texture: VkFormat %u stays single-format - a mutable image over its %u same-size format(s) is refused (VkResult %d%s)",
++                         vkfmt, nlist, (int)qr, gif ? "" : ", no vkGetPhysicalDeviceImageFormatProperties2"); vmask = 0; nlist = 0; }
++        }
++        ce.ok = 1; ce.storage = storage ? 1 : 0; ce.render = render ? 1 : 0;
++        ce.mutable_ok = mutable_ok ? 1 : 0; ce.vmask = vmask; ce.nlist = nlist;
++        if (nlist) memcpy(ce.vlist, vlist, nlist * sizeof(VkFormat));
++        pthread_mutex_lock(&g_buf_alias_fmt_lock);
++        int exists = 0;
++        for (uint32_t i = 0; i < g_buf_alias_fmt_count; i++) {
++            const nvmtl_buf_alias_fmt_entry *e = &g_buf_alias_fmt_cache[i];
++            if (e->vkfmt == vkfmt && e->bpp == bpp && e->a8 == key_a8 && e->wantS == key_s && e->wantR == key_r && e->linmod == key_lm) { exists = 1; break; }
++        }
++        if (!exists && g_buf_alias_fmt_count < (uint32_t)(sizeof g_buf_alias_fmt_cache / sizeof *g_buf_alias_fmt_cache))
++            g_buf_alias_fmt_cache[g_buf_alias_fmt_count++] = ce;
++        pthread_mutex_unlock(&g_buf_alias_fmt_lock);
++    }
+     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp;
+     out->storage = storage ? 1 : 0; out->mtl_type = 2; out->layers = 1;
+     VkSubresourceLayout pl = { 0, 0, (VkDeviceSize)row_pitch, 0, 0 };
+@@ -11082,55 +11179,17 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+             | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
+         VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_PREINITIALIZED };
+-    /* Name every format of this texture's own size that the device will carry for this tiling and
+-       usage, so that a view of any of them is legal. A format that cannot be proved supported is
+-       left out, because naming it would fail the whole vkCreateImage, and the mask of the ones
+-       that made it in is kept on the image so a view of an unlisted format stays refused. */
+-    uint32_t vmask = 0;
+-    const VkFormat *vtbl = NULL;
+-    const uint32_t vtbln = a8 ? 0 : nvmtl_vk_view_group(bpp, &vtbl);
+-    VkFormat vlist[32];
+-    uint32_t nlist = 0;
+-    VkImageFormatListCreateInfo fl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, ici.pNext, 0, vlist };
+-    if (vtbln) {
+-        const VkFormatFeatureFlags need = nvmtl_vk_usage_features(ici.usage);
+-        int self_listed = 0;
+-        for (uint32_t i = 0; i < vtbln && nlist < (uint32_t)(sizeof vlist / sizeof *vlist); i++) {
+-            VkFormatProperties pp; memset(&pp, 0, sizeof pp);
+-            if (gfp) gfp(g_pdev, vtbl[i], &pp);
+-            if ((pp.linearTilingFeatures & need) != need) continue;
+-            if ((uint32_t)vtbl[i] == vkfmt) self_listed = 1;
+-            vlist[nlist++] = vtbl[i];
+-            vmask |= 1u << i;
+-        }
+-        /* An image has to name its own format. If it did not survive the filter then this size
+-           group cannot describe it, so fall through to a single-format image rather than build a
+-           list the driver will reject. */
+-        if (!self_listed || nlist < 2) {
+-            if (nlist) nvlog("buffer texture: VkFormat %u stays single-format - only %u of its %u same-size format(s) are supported LINEAR for usage 0x%x%s",
+-                             vkfmt, nlist, vtbln, (unsigned)ici.usage, self_listed ? "" : " and its own format is not among them");
+-            vmask = 0; nlist = 0;
+-        }
+-    }
+-    if (nlist) {
+-        PFN_vkGetPhysicalDeviceImageFormatProperties2 gif = (PFN_vkGetPhysicalDeviceImageFormatProperties2)
+-            pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceImageFormatProperties2");
+-        VkImageFormatListCreateInfo qfl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, NULL, nlist, vlist };
+-        VkPhysicalDeviceImageDrmFormatModifierInfoEXT qmi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT, &qfl,
+-            0 , VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+-        VkPhysicalDeviceImageFormatInfo2 qi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, g_linmod ? (void *)&qmi : (void *)&qfl,
+-            ici.format, ici.imageType, ici.tiling, ici.usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT };
+-        VkImageFormatProperties2 qo; memset(&qo, 0, sizeof qo); qo.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+-        VkResult qr = gif ? gif(g_pdev, &qi, &qo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+-        if (qr == VK_SUCCESS) { ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; fl.viewFormatCount = nlist; ici.pNext = &fl; }
+-        else { nvlog("buffer texture: VkFormat %u stays single-format - a mutable image over its %u same-size format(s) is refused (VkResult %d%s)",
+-                     vkfmt, nlist, (int)qr, gif ? "" : ", no vkGetPhysicalDeviceImageFormatProperties2"); vmask = 0; nlist = 0; }
++    VkImageFormatListCreateInfo fl = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, ici.pNext, nlist, vlist };
++    if (mutable_ok && nlist) {
++        ici.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++        ici.pNext = &fl;
+     }
+     VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(buffer texture)");
+     out->layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+     out->vkflags = (uint32_t)ici.flags; out->usage = (uint32_t)ici.usage; out->vfl = vmask;
+     if (!g_linmod) {
+-        PFN_vkGetImageSubresourceLayout gsl = (PFN_vkGetImageSubresourceLayout)pvkGetInstanceProcAddr(g_inst, "vkGetImageSubresourceLayout");
++        static PFN_vkGetImageSubresourceLayout gsl; static int gsl_tried;
++        if (!gsl_tried) { gsl_tried = 1; gsl = (PFN_vkGetImageSubresourceLayout)pvkGetInstanceProcAddr(g_inst, "vkGetImageSubresourceLayout"); }
+         VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 }; VkSubresourceLayout got; memset(&got, 0, sizeof got);
+         if (gsl) gsl(g_dev, (VkImage)out->img, &sr, &got);
+         if (!gsl || got.rowPitch != row_pitch || got.offset) {
