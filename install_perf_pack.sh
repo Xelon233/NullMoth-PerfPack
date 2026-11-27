@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# NullMoth 3.1 PerfPack v1.0.1 — 一键安装 & macOS 小版本更新后 10 秒恢复脚本
+# NullMoth 3.1 PerfPack v1.0.2 — 一键安装 & macOS 小版本更新后 10 秒恢复脚本
 # 适用系统：macOS 15 (Sequoia) / macOS 26 (Tahoe) x86_64 + 已安装 NullMoth 3.1
 # 适用显卡：NullMoth 3.1 支持的所有 NVIDIA Turing / Ampere / Ada / Blackwell 显卡
 # ==============================================================================
@@ -16,7 +16,7 @@ CONF_BAK="/Library/GPUBundles/nvmtl/nvrm610.conf.bak.v31"
 TUNING_SH="/Library/NullMoth/perfpack-tuning.sh"
 TUNING_PLIST="/Library/LaunchDaemons/com.nullmoth.perfpack-tuning.plist"
 
-echo "=== NullMoth 3.1 PerfPack v1.0.1 安装与恢复程序 ==="
+echo "=== NullMoth 3.1 PerfPack v1.0.2 安装与恢复程序 ==="
 
 # 1. 检测架构与 macOS 主版本
 ARCH="$(uname -m)"
@@ -57,6 +57,7 @@ done
 sudo mkdir -p "$ARCHIVE" "$BAK"
 if [ -d "$BIN_DIR" ]; then
   [ -f "$BIN_DIR/NVMTLDriver" ] && sudo cp "$BIN_DIR/NVMTLDriver" "$ARCHIVE/NVMTLDriver"
+  [ -f "$BIN_DIR/libnvmtl_translate.dylib" ] && sudo cp "$BIN_DIR/libnvmtl_translate.dylib" "$ARCHIVE/libnvmtl_translate.dylib"
   [ -f "$BIN_DIR/libvulkan_nouveau.dylib" ] && sudo cp "$BIN_DIR/libvulkan_nouveau.dylib" "$ARCHIVE/libvulkan_nouveau.dylib"
   [ -f "$BIN_DIR/NVRMFB" ] && sudo cp "$BIN_DIR/NVRMFB" "$ARCHIVE/NVRMFB"
   [ -f "$BIN_DIR/$OS_MAJOR/NVAccel" ] && sudo cp "$BIN_DIR/$OS_MAJOR/NVAccel" "$ARCHIVE/NVAccel"
@@ -84,6 +85,7 @@ echo "动态库依赖与 dlopen 预检通过。"
 # 5. 首次自动备份原版 NullMoth 3.1（绝不覆盖已有备份）
 echo "=== [2/5] 备份原版 NullMoth 3.1 组件至 $BAK ==="
 [ ! -f "$BAK/NVMTLDriver" ] && sudo cp -p "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" "$BAK/NVMTLDriver"
+[ ! -f "$BAK/libnvmtl_translate.dylib" ] && [ -f "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" ] && sudo cp -p "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" "$BAK/libnvmtl_translate.dylib" || true
 [ ! -f "$BAK/libvulkan_nouveau.dylib" ] && sudo cp -p "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib" "$BAK/libvulkan_nouveau.dylib"
 [ ! -f "$CONF_BAK" ] && [ -f "$CONF" ] && sudo cp -p "$CONF" "$CONF_BAK" || true
 [ ! -d "$BAK/NVRMFB.kext" ] && sudo cp -Rp "/Library/Extensions/NVRMFB.kext" "$BAK/NVRMFB.kext"
@@ -97,6 +99,12 @@ sudo cp "$ARCHIVE/NVMTLDriver" "/Library/GPUBundles/NVMTLDriver.bundle/Contents/
 sudo chown root:wheel "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
 sudo chmod 755 "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
 sudo codesign -f -s - "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" 2>/dev/null || true
+
+if [ -f "$ARCHIVE/libnvmtl_translate.dylib" ]; then
+  sudo install -m 755 "$ARCHIVE/libnvmtl_translate.dylib" "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+  sudo chown root:wheel "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+  sudo codesign -f -s - "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" 2>/dev/null || true
+fi
 
 sudo cp "$ARCHIVE/libvulkan_nouveau.dylib" "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
 sudo chown root:wheel "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
@@ -198,6 +206,6 @@ sudo chown root:wheel /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 sudo chmod 644 /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 
 echo ""
-echo "✅ NullMoth 3.1 PerfPack v1.0.1 全部安装成功！请重启电脑生效。"
+echo "✅ NullMoth 3.1 PerfPack v1.0.2 全部安装成功！请重启电脑生效。"
 echo "提示：若日后 macOS 小版本升级后内核缓存失效，再次运行本脚本即可 10 秒恢复。"
 echo "如需回滚原版 NullMoth 3.1，请执行：zsh $SCRIPT_DIR/uninstall_perf_pack.sh"

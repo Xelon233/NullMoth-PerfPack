@@ -1,0 +1,42 @@
+diff --git a/translator/wrapper/src/buffer_addresses.rs b/translator/wrapper/src/buffer_addresses.rs
+index af7c0d0..c4b1e23 100644
+--- a/translator/wrapper/src/buffer_addresses.rs
++++ b/translator/wrapper/src/buffer_addresses.rs
+@@ -161,11 +161,20 @@ fn lower_addresses(bytes: &[u8]) -> Result<Vec<u8>, String> {
+     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| Some(r.0) != table_var).collect();
+     // A buffer whose block holds a runtime array is read wherever its data points (a light list, a froxel grid) and
+     // past its end whenever the data says so. Apple's GPUs return garbage for such a read; through a physical address
+-    // it is an MMU fault that takes the device away. These buffers keep their descriptor, which the device
+-    // bounds-checks with robustBufferAccess; fixed-size blocks still move to addresses.
++    // it is an MMU fault that takes the device away. Graphics stages keep these descriptors so robustBufferAccess can
++    // bounds-check them; compute pipelines run without robustBufferAccess by default and Metal compute kernels (e.g.
++    // Halide/Photoshop) bind byte buffers at non-16-byte offsets (such as 4100) that only the address table can reach.
++    let compute_only = !m.entry_points.is_empty()
++        && m.entry_points
++            .iter()
++            .all(|e| e.operands.first() == Some(&Operand::ExecutionModel(ExecutionModel::GLCompute)));
+     let mut value_types = HashMap::new();
+     for i in m.all_inst_iter() { if let (Some(n),Some(t)) = (i.result_id,i.result_type) { value_types.insert(n,t); } }
+-    let (kept, kept_derived) = kept_roots(&m, &defs, &sb_types, &roots, &value_types);
++    let (kept, kept_derived) = if compute_only {
++        (HashSet::new(), HashSet::new())
++    } else {
++        kept_roots(&m, &defs, &sb_types, &roots, &value_types)
++    };
+     let roots: Vec<(u32,u32,u32)> = roots.into_iter().filter(|r| !kept.contains(&r.0)).collect();
+     if roots.is_empty() { return Ok(bytes.to_vec()); }
+     for &(n,_,b) in &roots {
+@@ -436,4 +445,13 @@ OpFunctionEnd
+     #[test] fn rejects_unknown_descriptor_abi() {
+         assert!(lower(&source(&FIXTURE.replace("Binding 0","Binding 32"))).unwrap_err().contains("unsupported source buffer"));
+     }
++    #[test] fn compute_data_dependent_runtime_array_uses_address_table() {
++        let asm = FIXTURE
++            .replace("%p = OpAccessChain %pu %buf %zero %one", "%idxp = OpAccessChain %pu %buf %zero %zero\n%idx = OpLoad %uint %idxp\n%p = OpAccessChain %pu %buf %zero %idx");
++        let input = source(&asm); validate(&input);
++        let output = lower(&input).unwrap(); validate(&output);
++        let m = rspirv::dr::load_bytes(&output).unwrap();
++        assert!(m.all_inst_iter().any(|i| i.class.opcode == Op::ConvertUToPtr));
++        assert!(m.annotations.iter().any(|i| i.operands.ends_with(&[Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(640)])));
++    }
+ }

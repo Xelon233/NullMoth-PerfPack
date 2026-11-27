@@ -8,7 +8,7 @@
 
 ## 核心实测效果（RTX 3060 Laptop 6GB · 2K 165Hz HiDPI + 外接 2K 144Hz 双屏 · macOS 26.7.2）
 
-| 指标 | 优化前（NullMoth 3.1 默认） | 优化后（PerfPack v1.0.1） |
+| 指标 | 优化前（NullMoth 3.1 默认） | 优化后（PerfPack v1.0.2） |
 | :--- | :---: | :---: |
 | 显示翻转平均耗时 | `3.56 ms` | **`0.20–0.40 ms`**（降幅 ~90%） |
 | 同步翻转阻塞 / 迟到跳帧 / 稳态 GPU 超时 | `8–9` 次超时 | **`0` / `0` / `0`** |
@@ -32,7 +32,7 @@
 
 ## 快速安装（普通用户推荐）
 
-1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新版本的 `NullMoth-3.1-PerfPack-v1.0.1.tar.gz` 并解压；
+1. 前往本仓库 **[Releases 页面](../../releases)** 下载最新版本的 `NullMoth-3.1-PerfPack-v1.0.2.tar.gz` 并解压；
 2. 在终端进入解压后的目录并执行：
 
 ```zsh
@@ -68,6 +68,7 @@ zsh uninstall_perf_pack.sh
 - **表面导入与别名缓存**：`NVMTL_IC_SLOTS` 扩至 `512`（分批 64 槽清理 + `250 ms` 过期节流），`>= 4 GB` 显存默认导入缓存上限提至 `64 MB`；新增 32 槽 `buffer_alias` 格式/视图静态缓存与 256 槽独占借还式 `VkImage`/`VkImageView` 别名停放缓存（`NVMTL_SURF_IMG_PARK=0` 可关闭）；
 - **高频流式 Electron Agent 隔离**：新增 `NVMTL_ANGLE_METAL_EXCLUDE` 进程前缀排除（默认 `Antigravity,Qoder,WorkBuddy`），切断高频 `IOSurface` 核态锁轰炸，同时保留 Chrome / 浏览器 / 3D 应用 100% 满血 Metal 加速；
 - **着色器磁盘缓存**：`MESA_SHADER_CACHE_MAX_SIZE=2G`。
+- **`patches/xlate-compute-unaligned-ssbo.patch`（`libnvmtl_translate.dylib`，v1.0.2 新增）**：对纯 `GLCompute` 着色器跳过 `kept_roots`，将带 `RuntimeArray` 的 Compute buffer 统一下沉到 `PhysicalStorageBuffer` + `Binding 640` 地址表，修复 Adobe Photoshop 2025 等应用绑定非 16 字节对齐偏移（如 `4100`）时回退 `dummyB` 导致的 `VK_ERROR_DEVICE_LOST` 闪退与画布全透明问题。
 
 ### 3. Vulkan 驱动（`nvk` / `libvulkan_nouveau.dylib`）
 - **`patches/nvk-shadow-recycle.patch`**：为 `nvk_CmdBeginRendering` 的 `linear_tiled_shadow_mem` 增加带 GPU fence 安全保护、默认 `96 MB` 上限、16 槽、5 秒空闲自动释放与 `>= 1 MB` 窗口 **`4 MB` 跨尺寸桶化** 的复用池（`NVK_SHADOW_RECYCLE_MB=0` 可关闭），窗口缩放期间核态 tiled 分配耗时压至 `0 ms`；

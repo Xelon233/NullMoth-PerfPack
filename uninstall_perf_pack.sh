@@ -27,6 +27,12 @@ if [ -f "$BAK/NVMTLDriver" ]; then
   sudo codesign -f -s - "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" 2>/dev/null || true
 fi
 
+if [ -f "$BAK/libnvmtl_translate.dylib" ]; then
+  sudo install -m 755 "$BAK/libnvmtl_translate.dylib" "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+  sudo chown root:wheel "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+  sudo codesign -f -s - "/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/libnvmtl_translate.dylib" 2>/dev/null || true
+fi
+
 if [ -f "$BAK/libvulkan_nouveau.dylib" ]; then
   sudo cp -p "$BAK/libvulkan_nouveau.dylib" "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
   sudo chown root:wheel "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib"
