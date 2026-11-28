@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # ==============================================================================
-# NullMoth 3.1 PerfPack v1.0.2 — 一键安装 & macOS 小版本更新后 10 秒恢复脚本
+# NullMoth 3.1 PerfPack v1.0.3 — 一键安装 & macOS 小版本更新后 10 秒恢复脚本
 # 适用系统：macOS 15 (Sequoia) / macOS 26 (Tahoe) x86_64 + 已安装 NullMoth 3.1
 # 适用显卡：NullMoth 3.1 支持的所有 NVIDIA Turing / Ampere / Ada / Blackwell 显卡
 # ==============================================================================
@@ -16,7 +16,7 @@ CONF_BAK="/Library/GPUBundles/nvmtl/nvrm610.conf.bak.v31"
 TUNING_SH="/Library/NullMoth/perfpack-tuning.sh"
 TUNING_PLIST="/Library/LaunchDaemons/com.nullmoth.perfpack-tuning.plist"
 
-echo "=== NullMoth 3.1 PerfPack v1.0.2 安装与恢复程序 ==="
+echo "=== NullMoth 3.1 PerfPack v1.0.3 安装与恢复程序 ==="
 
 # 1. 检测架构与 macOS 主版本
 ARCH="$(uname -m)"
@@ -206,6 +206,6 @@ sudo chown root:wheel /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 sudo chmod 644 /Library/KernelCollections/AuxiliaryKernelExtensions.kc
 
 echo ""
-echo "✅ NullMoth 3.1 PerfPack v1.0.2 全部安装成功！请重启电脑生效。"
+echo "✅ NullMoth 3.1 PerfPack v1.0.3 全部安装成功！请重启电脑生效。"
 echo "提示：若日后 macOS 小版本升级后内核缓存失效，再次运行本脚本即可 10 秒恢复。"
 echo "如需回滚原版 NullMoth 3.1，请执行：zsh $SCRIPT_DIR/uninstall_perf_pack.sh"
